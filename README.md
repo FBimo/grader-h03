@@ -15,35 +15,59 @@ Sisa **53 poin** (bertanda **Manual**) dinilai asisten dosen dari lembar jawaban
 
 ## Persiapan (sekali saja)
 
-Butuh Python 3.11 atau lebih baru.
+Butuh Python 3.11 atau lebih baru. Setelah persiapan, `pytest -q tests` harus menampilkan semua uji lulus.
+
+**macOS / Linux**
 
 ```bash
-git clone <url-repo-ini> grader-h03
+git clone https://github.com/FBimo/grader-h03 grader-h03
 cd grader-h03
-python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
+python3 --version                  # pastikan 3.11+; di macOS pakai python3, bukan python
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
-pytest -q tests                    # harus lulus semua sebelum dipakai
+pytest -q tests
 ```
+
+Jika `python3` belum ada di macOS, pasang lewat `brew install python` atau installer dari python.org.
+
+**Windows (PowerShell)**
+
+```powershell
+git clone https://github.com/FBimo/grader-h03 grader-h03
+cd grader-h03
+python --version                   # pastikan 3.11+
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+pytest -q tests
+```
+
+Jika muncul error "running scripts is disabled", jalankan sekali
+`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, lalu aktifkan ulang venv.
+
+Setiap membuka terminal baru, aktifkan ulang venv (`source .venv/bin/activate` atau `.venv\Scripts\Activate.ps1`)
+sebelum menjalankan grader.
 
 ## Alur penilaian
 
-1. **Satu orang** (koordinator) mengunduh semua berkas `.pkt` dari slot pengumpulan H03 di SCeLE ke folder `submissions/`.
+1. Asisten mengunduh semua berkas `.pkt` dari slot pengumpulan H03 di SCeLE ke folder `submissions/`.
    Folder ini diabaikan git; berkas mahasiswa tidak boleh di-commit.
 2. Jalankan grader dalam mode batch:
    ```bash
    python grade_h03.py --batch submissions/ --out hasil_grader_h03.csv --delimiter ";"
    ```
-   Pakai `--delimiter ";"` agar CSV langsung terbaca rapi di Excel berlokal Indonesia.
-3. Bagikan CSV ke asisten dosen. Asisten **tidak** mengoreksi ulang poin grader; asisten menilai butir Manual dari PDF
-   dengan CSV sebagai acuan (nilai X, NPM3, process-id, dan penanda F1–F3).
-4. Baris berstatus `error` (berkas rusak, bukan `.pkt`, atau nama berkas tidak memuat NPM) ditangani sesuai prosedur
+   Pakai `--delimiter ";"` agar CSV langsung terbaca rapi di Excel.
+3. Baris berstatus `error` (berkas rusak, bukan `.pkt`, atau nama berkas tidak memuat NPM) ditangani sesuai prosedur
    **Kelengkapan Berkas Pengumpulan** pada dokumen tutorial.
+
+Perintah di README ini ditulis dengan `/`; di Windows, `/` pada path juga diterima oleh Python, atau ganti dengan `\`.
+Setelah venv aktif, perintah `python` berlaku di semua sistem operasi.
 
 Untuk memeriksa satu peserta secara rinci:
 
 ```bash
-python grade_h03.py submissions/H03_2306123123.pkt          # ringkasan per butir
+python grade_h03.py submissions/H03_2306123123.pkt          # ringkasan per poin
 python grade_h03.py H03_salah_nama.pkt --npm 2306123123      # jika nama berkas tidak sesuai pola
 python grade_h03.py submissions/H03_2306123123.pkt --json   # keluaran JSON
 ```
@@ -57,12 +81,12 @@ NPM diambil dari nama berkas dengan pola `H03_[NPM].pkt` (10 digit).
 | `file`, `npm`, `status` | Nama berkas, NPM, `ok` atau `error` |
 | `score`, `max` | Skor grader dan skor maksimal (47) |
 | `X`, `NPM3`, `Process-id MedPrima`, `Total Farmasi`, `Total Klinik`, `Akhir pool minimal` | Marking Table: nilai unik peserta untuk koreksi manual |
-| `T1` … `N10` | Poin tiap butir grader (lihat tabel di bawah) |
+| `T1` … `N10` | Poin grader (lihat tabel di bawah) |
 | `F1`, `F2`, `F3` | Penanda tanpa poin (lihat di bawah) |
-| `catatan` | Alasan pengurangan poin per butir |
+| `catatan` | Alasan pengurangan per poin |
 | `error` | Pesan kesalahan jika `status = error` |
 
-## Butir yang dinilai grader (47 poin)
+## Poin yang dinilai grader (47 poin)
 
 | Bagian | Butir | Poin | Yang diperiksa |
 |---|---|---|---|
@@ -98,10 +122,4 @@ akhir pool minimal = 202.X.32.3 + (total perangkat Farmasi + Klinik − 1).
 
 Packet Tracer tidak menyimpan **IP hasil DHCP** dan **status Simple PDU (Successful/Failed)** di berkas `.pkt`.
 Karena itu A5 memeriksa pengaturan DHCP (bukan IP-nya), dan seluruh hasil uji konektivitas dinilai manual dari lembar jawaban.
-Warna koneksi dan isi note juga dinilai manual dari tangkapan layar.
-
-## Pengembangan
-
-- Jalankan `pytest -q tests` setelah setiap perubahan. Uji mencakup berkas solusi (47/47), 15 varian jawaban salah, dan mode batch.
-- Perubahan pada `vendor/ptdecoder/` harus dicerminkan juga di `patches/ptdecoder_h03.patch`
-  (`diff` terhadap ptdecoder commit `cabaaed`).
+Warna koneksi dan isi note juga dinilai manual dari screenshot.
