@@ -1,0 +1,433 @@
+diff --git a/ptdecoder/__init__.py b/ptdecoder/__init__.py
+index 5579868..a2fb42a 100644
+--- a/ptdecoder/__init__.py
++++ b/ptdecoder/__init__.py
+@@ -21,6 +21,7 @@ from ptdecoder.exceptions import (
+ from ptdecoder.crypto import decrypt_pkt
+ from ptdecoder.models import (
+     AclRule,
++    CliInterface,
+     Connection,
+     Device,
+     DhcpPool,
+@@ -138,6 +139,7 @@ async def decrypt_pkt_async(
+ 
+ 
+ __all__ = [
++    "CliInterface",
+     "parse_pkt",
+     "parse_pkt_async",
+     "decrypt_pkt",
+diff --git a/ptdecoder/models.py b/ptdecoder/models.py
+index 837c46c..941bad7 100644
+--- a/ptdecoder/models.py
++++ b/ptdecoder/models.py
+@@ -101,6 +101,8 @@ class Connection:
+     to_device: Device
+     to_interface: Interface
+     cable_type: str | None = None
++    from_port_name: str | None = None  # Port name as stored on the cable, e.g. 'Serial0/1/0'
++    to_port_name: str | None = None
+ 
+ 
+ @dataclass
+@@ -110,6 +112,7 @@ class AclRule:
+     protocol: str | None = None
+     source: str | None = None
+     destination: str | None = None
++    source_wildcard: str | None = None
+ 
+ 
+ @dataclass
+@@ -128,6 +131,8 @@ class NatRule:
+     acl: AclRule | None = None  # First-class AclRule instance
+     pool: NatPool | None = None  # First-class NatPool instance
+     overload: bool = False
++    acl_name: str | None = None  # ACL number/name as written, even if the ACL itself is missing
++    pool_name: str | None = None  # Pool name as written, even if the pool itself is missing
+ 
+ 
+ @dataclass
+@@ -162,6 +167,16 @@ class StaticRoute:
+     next_hop: str
+ 
+ 
++@dataclass
++class CliInterface:
++    """Interface block as written in the router running-config."""
++    name: str
++    ip: str | None = None
++    subnet_mask: str | None = None
++    nat_role: str | None = None  # "inside" | "outside" | None
++    shutdown: bool = False
++
++
+ @dataclass
+ class RouterConfig:
+     hostname: str | None = None
+@@ -173,6 +188,11 @@ class RouterConfig:
+     acls: list[AclRule] = field(default_factory=list)
+     nat_pools: list[NatPool] = field(default_factory=list)
+     nat_rules: list[NatRule] = field(default_factory=list)
++    cli_interfaces: list[CliInterface] = field(default_factory=list)
++
++    def get_cli_interface(self, name: str) -> CliInterface | None:
++        """Lookup a running-config interface block by name (e.g. 'Serial0/1/0')."""
++        return next((i for i in self.cli_interfaces if i.name.lower() == name.lower()), None)
+ 
+ 
+ @dataclass
+@@ -313,6 +333,7 @@ class PktDocument:
+                     "static_routes": [asdict(r) for r in dev.router_config.static_routes],
+                     "acls": [asdict(a) for a in dev.router_config.acls],
+                     "nat_pools": [asdict(np) for np in dev.router_config.nat_pools],
++                    "cli_interfaces": [asdict(ci) for ci in dev.router_config.cli_interfaces],
+                     "nat_rules": [
+                         {
+                             "nat_type": nr.nat_type,
+@@ -334,6 +355,8 @@ class PktDocument:
+                 "to_device": conn.to_device.name,
+                 "to_interface": conn.to_interface.name,
+                 "cable_type": conn.cable_type,
++                "from_port_name": conn.from_port_name,
++                "to_port_name": conn.to_port_name,
+             })
+ 
+         for sc in self.scenarios:
+diff --git a/ptdecoder/parser.py b/ptdecoder/parser.py
+index 822ed7b..9a64869 100644
+--- a/ptdecoder/parser.py
++++ b/ptdecoder/parser.py
+@@ -5,6 +5,7 @@ devices, configurations, PDU scenarios, and notes while skipping heavy Base64 im
+ """
+ 
+ from __future__ import annotations
++import ipaddress
+ from datetime import datetime, timezone
+ import os
+ from pathlib import Path
+@@ -29,6 +30,7 @@ from ptdecoder.models import (
+     RouterConfig,
+     StaticRoute,
+     TopologyNote,
++    CliInterface,
+ )
+ 
+ 
+@@ -38,7 +40,6 @@ HEAVY_UNKNOWN_TAGS = {
+     "PIXMAPBANK",
+     "PIXMAP",
+     "MOVIEBANK",
+-    "PHYSICALWORKSPACE",
+     "SIMULATIONWORKSPACE",
+     "BACKGROUND",
+     "BACKGROUNDIMAGE",
+@@ -101,6 +102,7 @@ class PacketTracerSaxParser:
+         self.cur_scenario: dict[str, Any] | None = None
+         self.cur_pdu: dict[str, Any] | None = None
+         self.cur_cable: dict[str, str] | None = None
++        self.last_link_type: str = ""
+ 
+     def start_element(self, name: str, attrs: dict[str, str]) -> None:
+         self.element_count += 1
+@@ -118,7 +120,16 @@ class PacketTracerSaxParser:
+         self.char_buffer = []
+         self.current_text_len = 0
+ 
+-        # Selective skipping of heavy media, binary images, and non-topology workspace payloads
++        # Selective skipping of heavy media, binary images, and non-topology workspace payloads.
++        # PHYSICALWORKSPACE is skipped except for its NOTES subtree, where Packet Tracer stores workspace notes.
++        if (
++            name != "PHYSICALWORKSPACE"
++            and "PHYSICALWORKSPACE" in self.current_path
++            and "NOTES" not in self.current_path
++        ):
++            self.skip_depth += 1
++            return
++
+         if name in HEAVY_UNKNOWN_TAGS:
+             self.skip_depth += 1
+             return
+@@ -140,6 +151,8 @@ class PacketTracerSaxParser:
+                 "interfaces": [],
+                 "cli_lines": [],
+             }
++        elif name == "TYPE" and self.cur_device is not None and self.current_path[-2:] == ["ENGINE", "TYPE"]:
++            self.cur_device["model"] = attrs.get("model", "") or self.cur_device["model"]
+         elif name == "PORT" and self.cur_device is not None:
+             self.cur_port = {
+                 "name": "",
+@@ -161,12 +174,12 @@ class PacketTracerSaxParser:
+                 "wifi_encryption": None,
+             }
+         elif name == "CABLE" or name == "CONNECTION":
+-            self.cur_cable = {"from": "", "from_port": "", "to": "", "to_port": "", "type": ""}
++            self.cur_cable = {"from": "", "from_port": "", "to": "", "to_port": "", "type": self.last_link_type}
+         elif name == "NOTE":
+             self.cur_note = {"text": "", "x": 0.0, "y": 0.0, "uuid": attrs.get("uuid")}
+         elif name == "SCENARIO":
+             self.cur_scenario = {"name": attrs.get("name", "Scenario"), "pdus": []}
+-        elif name == "PDU" and self.cur_scenario is not None:
++        elif name == "PDU" and self.cur_scenario is not None and self.current_path[-2:] == ["SCENARIO", "PDU"]:
+             self.cur_pdu = {"source": "", "destination": "", "type": "ICMP", "last_status": None}
+         elif name == "DESTINATION" and self.cur_pdu is not None:
+             if "device" in attrs:
+@@ -184,9 +197,11 @@ class PacketTracerSaxParser:
+         # Parse Metadata Timestamps
+         if name == "VERSION" and len(self.current_path) == 2:
+             self.version = text
+-        elif name in ("STARTTIME", "DATE_TIME") and text.isdigit() and self.save_time is None:
++        elif name in ("STARTTIME", "DATE_TIME") and text.isdigit():
++            # Several timestamps exist (e.g. files bundled with IOS images dated 1993); keep the latest one
+             val = int(text)
+-            if val > 1000000000:
++            val_ms = val if val > 100000000000 else val * 1000
++            if val > 1000000000 and (self.save_time_unix_ms is None or val_ms > self.save_time_unix_ms):
+                 self.save_time_unix_ms = val if val > 100000000000 else val * 1000
+                 self.save_time = datetime.fromtimestamp(self.save_time_unix_ms / 1000.0, tz=timezone.utc)
+ 
+@@ -206,8 +221,14 @@ class PacketTracerSaxParser:
+             elif name == "Y_COORD" or (name == "Y" and "COORD_SETTINGS" in self.current_path):
+                 try: self.cur_device["y"] = float(text)
+                 except ValueError: pass
++            elif name == "SAVE_REF_ID" and text and not self.cur_device["ref_id"]:
++                self.cur_device["ref_id"] = text
+             elif name == "LINE":
+-                self.cur_device["cli_lines"].append(text)
++                # Only the running-config is graded; STARTUPCONFIG lines are kept apart as a fallback
++                if "STARTUPCONFIG" in self.current_path:
++                    self.cur_device.setdefault("startup_lines", []).append(text)
++                else:
++                    self.cur_device["cli_lines"].append(text)
+ 
+             # Port builder populator
+             if self.cur_port is not None:
+@@ -261,6 +282,10 @@ class PacketTracerSaxParser:
+                 self.devices.append(dev_obj)
+                 self.cur_device = None
+ 
++        # LINK/TYPE (eCopper, eSerial, ...) precedes the CABLE element and is the only type serial links carry
++        if name == "TYPE" and self.current_path[-2:] == ["LINK", "TYPE"]:
++            self.last_link_type = text
++
+         # Cable / Connection builder populator
+         if self.cur_cable is not None:
+             if name in ("FROM", "DEV1", "FROM_DEVICE"):
+@@ -305,10 +330,12 @@ class PacketTracerSaxParser:
+                 self.cur_scenario["description"] = text
+ 
+             if self.cur_pdu is not None:
+-                if name == "SOURCE": self.cur_pdu["source"] = text
+-                elif name == "TYPE": self.cur_pdu["type"] = text or "ICMP"
+-                elif name in ("LAST_STATUS", "STATUS"): self.cur_pdu["last_status"] = text
+-                elif name == "PDU":
++                # Only direct children of the scenario-level PDU; nested PDU elements describe headers
++                top = self.current_path[-3:-1] == ["SCENARIO", "PDU"]
++                if name == "SOURCE" and top: self.cur_pdu["source"] = text
++                elif name == "TYPE" and top: self.cur_pdu["type"] = {"0": "ICMP", "": "ICMP"}.get(text, text)
++                elif name in ("LAST_STATUS", "STATUS") and top: self.cur_pdu["last_status"] = text
++                elif name == "PDU" and self.current_path[-2:] == ["SCENARIO", "PDU"]:
+                     if self.cur_pdu["source"] and self.cur_pdu["destination"]:
+                         self.cur_scenario["pdus"].append(self.cur_pdu)
+                     self.cur_pdu = None
+@@ -356,7 +383,22 @@ class PacketTracerSaxParser:
+             interfaces.append(iface)
+ 
+         # Parse Router CLI Config lines if present
+-        router_config = self._parse_router_cli(raw_dev["cli_lines"]) if raw_dev["cli_lines"] else None
++        lines = raw_dev["cli_lines"] or raw_dev.get("startup_lines") or []
++        router_config = self._parse_router_cli(lines) if lines else None
++
++        # Ports carry no name element in the XML. For devices with a running-config, the physical
++        # interface blocks appear in the same order as the PORT elements, so borrow their names
++        # when the counts match and every IP configured on both sides agrees.
++        if router_config and router_config.cli_interfaces:
++            physical = [ci for ci in router_config.cli_interfaces
++                        if not ci.name.lower().startswith(("vlan", "loopback", "tunnel", "bvi", "dialer", "virtual"))]
++            if len(physical) == len(interfaces) and all(
++                not (ci.ip and it.ip) or ci.ip == it.ip for ci, it in zip(physical, interfaces)
++            ):
++                for ci, it in zip(physical, interfaces):
++                    it.name = ci.name
++                    if ci.nat_role:
++                        it.nat_role = ci.nat_role
+ 
+         dev = Device(
+             name=raw_dev["name"],
+@@ -383,56 +425,93 @@ class PacketTracerSaxParser:
+         acls: list[AclRule] = []
+         nat_pools: list[NatPool] = []
+         nat_rules: list[NatRule] = []
++        cli_interfaces: list[CliInterface] = []
++        raw_dynamic: list[tuple[str, str | None, bool, str]] = []  # (acl, pool, overload, kind)
+ 
+         cur_pool: DhcpPool | None = None
+         cur_ospf: OspfConfig | None = None
++        cur_if: CliInterface | None = None
+ 
+         for line in cli_lines:
+             s_line = line.strip()
+             if not s_line:
+                 continue
++            parts = s_line.split()
++
++            # LINE text is stripped of indentation, so sub-mode context ends at "!" or at the next top-level command
++            if s_line == "!" or parts[0] in ("interface", "router", "line", "hostname", "access-list", "end") \
++                    or s_line.startswith(("ip dhcp pool ", "ip nat pool ", "ip nat inside source ", "ip nat outside source ", "ip route ")):
++                cur_pool = None
++                cur_ospf = None
++                cur_if = None
++            if s_line == "!":
++                continue
+ 
+-            if s_line.startswith("hostname "):
+-                hostname = s_line.split()[1]
+-            elif s_line.startswith("ip dhcp pool "):
+-                pool_name = s_line.split()[3]
+-                cur_pool = DhcpPool(name=pool_name)
++            if parts[0] == "hostname" and len(parts) > 1:
++                hostname = parts[1]
++            elif parts[0] == "interface" and len(parts) > 1:
++                cur_if = CliInterface(name=parts[1])
++                cli_interfaces.append(cur_if)
++            elif cur_if is not None:
++                if parts[:2] == ["ip", "address"] and len(parts) >= 4:
++                    cur_if.ip, cur_if.subnet_mask = parts[2], parts[3]
++                elif parts[:2] == ["ip", "nat"] and len(parts) >= 3 and parts[2] in ("inside", "outside"):
++                    cur_if.nat_role = parts[2]
++                elif s_line == "shutdown":
++                    cur_if.shutdown = True
++            elif s_line.startswith("ip dhcp pool ") and len(parts) >= 4:
++                cur_pool = DhcpPool(name=parts[3])
+                 dhcp_pools.append(cur_pool)
+-            elif cur_pool and s_line.startswith("network "):
+-                parts = s_line.split()
+-                if len(parts) >= 3:
+-                    cur_pool.network = parts[1]
+-                    cur_pool.mask = parts[2]
+-            elif cur_pool and s_line.startswith("default-router "):
+-                cur_pool.default_router = s_line.split()[1]
+-            elif cur_pool and s_line.startswith("dns-server "):
+-                cur_pool.dns_server = s_line.split()[1]
+-            elif s_line.startswith("router ospf "):
+-                pid = s_line.split()[2]
+-                cur_ospf = OspfConfig(process_id=pid)
++            elif cur_pool is not None:
++                if parts[0] == "network" and len(parts) >= 3:
++                    cur_pool.network, cur_pool.mask = parts[1], parts[2]
++                elif parts[0] == "default-router" and len(parts) >= 2:
++                    cur_pool.default_router = parts[1]
++                elif parts[0] == "dns-server" and len(parts) >= 2:
++                    cur_pool.dns_server = parts[1]
++            elif parts[:2] == ["router", "ospf"] and len(parts) >= 3:
++                cur_ospf = OspfConfig(process_id=parts[2])
+                 ospf_configs.append(cur_ospf)
+-            elif cur_ospf and s_line.startswith("router-id "):
+-                cur_ospf.router_id = s_line.split()[1]
+-            elif cur_ospf and s_line.startswith("network "):
+-                parts = s_line.split()
+-                if len(parts) >= 5 and parts[3] == "area":
++            elif cur_ospf is not None:
++                if parts[0] == "router-id" and len(parts) >= 2:
++                    cur_ospf.router_id = parts[1]
++                elif parts[0] == "network" and len(parts) >= 5 and parts[3] == "area":
+                     cur_ospf.networks.append(OspfNetwork(network=parts[1], wildcard_mask=parts[2], area=parts[4]))
+-            elif s_line.startswith("ip route "):
+-                parts = s_line.split()
+-                if len(parts) >= 5:
+-                    static_routes.append(StaticRoute(destination_prefix=parts[2], subnet_mask=parts[3], next_hop=parts[4]))
+-            elif s_line.startswith("access-list "):
+-                parts = s_line.split()
+-                if len(parts) >= 4:
+-                    acls.append(AclRule(name_or_number=parts[1], action=parts[2], source=parts[3]))
+-            elif s_line.startswith("ip nat pool "):
+-                parts = s_line.split()
+-                if len(parts) >= 6:
+-                    nat_pools.append(NatPool(name=parts[3], start_ip=parts[4], end_ip=parts[5], netmask=parts[-1]))
+-            elif s_line.startswith("ip nat inside source static "):
+-                parts = s_line.split()
+-                if len(parts) >= 6:
+-                    nat_rules.append(NatRule(nat_type="static", inside_local=parts[4], inside_global=parts[5]))
++            elif s_line.startswith("ip route ") and len(parts) >= 5:
++                static_routes.append(StaticRoute(destination_prefix=parts[2], subnet_mask=parts[3], next_hop=parts[4]))
++            elif parts[0] == "access-list" and len(parts) >= 4:
++                src, wc = parts[3], None
++                if src == "host" and len(parts) >= 5:
++                    src, wc = parts[4], "0.0.0.0"
++                elif src == "any":
++                    src, wc = "0.0.0.0", "255.255.255.255"
++                elif len(parts) >= 5:
++                    wc = parts[4]
++                acls.append(AclRule(name_or_number=parts[1], action=parts[2], source=src, source_wildcard=wc))
++            elif s_line.startswith("ip nat pool ") and len(parts) >= 6:
++                mask = parts[-1]
++                if "prefix-length" in parts:
++                    plen = int(parts[parts.index("prefix-length") + 1])
++                    mask = str(ipaddress.IPv4Network(f"0.0.0.0/{plen}").netmask)
++                nat_pools.append(NatPool(name=parts[3], start_ip=parts[4], end_ip=parts[5], netmask=mask))
++            elif s_line.startswith("ip nat inside source static ") and len(parts) >= 6:
++                nat_rules.append(NatRule(nat_type="static", inside_local=parts[4], inside_global=parts[5]))
++            elif s_line.startswith("ip nat inside source list ") and len(parts) >= 8:
++                # ip nat inside source list <acl> pool <name> [overload]  |  ... list <acl> interface <if> overload
++                overload = parts[-1] == "overload"
++                if parts[6] == "pool":
++                    raw_dynamic.append((parts[5], parts[7], overload, "pool"))
++                else:
++                    raw_dynamic.append((parts[5], None, True, "interface"))
++
++        for acl_name, pool_name, overload, kind in raw_dynamic:
++            acl = next((a for a in acls if a.name_or_number == acl_name), None)
++            pool = next((np for np in nat_pools if np.name == pool_name), None) if pool_name else None
++            nat_rules.append(NatRule(
++                nat_type="dynamic_pat" if overload else "dynamic_pool",
++                acl=acl, pool=pool, overload=overload,
++                acl_name=acl_name, pool_name=pool_name,
++            ))
+ 
+         return RouterConfig(
+             hostname=hostname,
+@@ -444,9 +523,24 @@ class PacketTracerSaxParser:
+             acls=acls,
+             nat_pools=nat_pools,
+             nat_rules=nat_rules,
++            cli_interfaces=cli_interfaces,
+         )
+ 
+ 
++def _resolve_cable_port(dev: Device, port_name: str) -> Interface | None:
++    """Find the interface a cable plugs into. Falls back to the first still-unnamed, unconnected
++    port (and gives it the cable's port name), which matches end devices whose first port is the NIC."""
++    iface = dev.get_interface(port_name) if port_name else None
++    if iface is not None:
++        return iface
++    iface = next((i for i in dev.interfaces if i.connected_device is None and i.name.startswith("Port_")), None)
++    if iface is None:
++        iface = next((i for i in dev.interfaces if i.connected_device is None), None)
++    if iface is not None and port_name and iface.name.startswith("Port_"):
++        iface.name = port_name
++    return iface
++
++
+ def _resolve_object_graph(handler: PacketTracerSaxParser, metadata: PktMetadata) -> PktDocument:
+     """Post-processing step resolving first-class object pointers across devices, connections, and scenarios."""
+     device_map: dict[str, Device] = {}
+@@ -462,8 +556,8 @@ def _resolve_object_graph(handler: PacketTracerSaxParser, metadata: PktMetadata)
+         from_dev = device_map.get(rc["from"])
+         to_dev = device_map.get(rc["to"])
+         if from_dev and to_dev:
+-            from_iface = from_dev.get_interface(rc["from_port"]) or (from_dev.interfaces[0] if from_dev.interfaces else None)
+-            to_iface = to_dev.get_interface(rc["to_port"]) or (to_dev.interfaces[0] if to_dev.interfaces else None)
++            from_iface = _resolve_cable_port(from_dev, rc["from_port"])
++            to_iface = _resolve_cable_port(to_dev, rc["to_port"])
+             if from_iface and to_iface:
+                 conn = Connection(
+                     from_device=from_dev,
+@@ -471,6 +565,8 @@ def _resolve_object_graph(handler: PacketTracerSaxParser, metadata: PktMetadata)
+                     to_device=to_dev,
+                     to_interface=to_iface,
+                     cable_type=rc.get("type"),
++                    from_port_name=rc.get("from_port") or None,
++                    to_port_name=rc.get("to_port") or None,
+                 )
+                 connections.append(conn)
+                 from_dev.connections.append(conn)

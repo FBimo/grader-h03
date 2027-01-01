@@ -1,0 +1,9 @@
+# Berkas mahasiswa dan hasil penilaian tidak boleh masuk repo
+submissions/
+*.csv
+*.pkt
+!tests/fixtures/H03_Sample.pkt
+
+__pycache__/
+.pytest_cache/
+.venv/

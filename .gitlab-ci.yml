@@ -1,0 +1,6 @@
+# Menjalankan uji grader setiap push. Tidak memproses berkas mahasiswa.
+test:
+  image: python:3.12-slim
+  script:
+    - pip install -r requirements.txt
+    - pytest -q tests
